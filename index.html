@@ -1,0 +1,232 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Vest Control: Plan B</title>
+<link href="https://fonts.googleapis.com/css2?family=Chakra+Petch:wght@400;700&display=swap" rel="stylesheet">
+<style>
+  :root { --bg:#06101c; --panel:#0c1d30; --line:#2bd9ff; --text:#d7f4ff; --ok:#3dffa0; --bad:#ff3b5c; --warn:#ffb020; }
+  * { box-sizing:border-box; margin:0; padding:0; }
+  body { min-height:100vh; color:var(--text); font-family:'Chakra Petch',system-ui,sans-serif; padding:16px;
+         background:var(--bg) repeating-linear-gradient(0deg,transparent 0 3px,rgba(43,217,255,.035) 3px 4px); }
+  main { max-width:460px; margin:auto; display:grid; gap:14px; }
+  header { display:flex; justify-content:space-between; align-items:center; border-bottom:2px solid var(--line); padding-bottom:8px; }
+  h1 { font-size:1.4rem; }
+  #status { color:var(--warn); font-weight:700; }
+  #status.on { color:var(--ok); }
+  button { font:700 1rem 'Chakra Petch',system-ui,sans-serif; color:var(--text); border:0; cursor:pointer; touch-action:manipulation;
+           clip-path:polygon(14px 0,100% 0,100% calc(100% - 14px),calc(100% - 14px) 100%,0 100%,0 14px); }
+  button:focus-visible { outline:3px solid var(--warn); outline-offset:-6px; }
+  button:disabled { opacity:.35; cursor:default; }
+  .row, #grid { display:grid; grid-template-columns:1fr 1fr; gap:10px; }
+  .row button { background:#14405c; padding:14px; }
+  #grid button { height:19vh; min-height:96px; background:var(--line); padding:2px; }
+  /* inner face sits 2px inside, which draws the glowing edge */
+  #grid span { display:grid; place-content:center; height:100%; background:var(--panel); font-size:1.3rem; clip-path:inherit; }
+  #grid button.ok span { background:var(--ok); color:var(--bg); }
+  #grid button.bad span { background:var(--bad); color:#fff; }
+  #log { height:160px; overflow-y:auto; background:var(--panel); border-left:3px solid var(--line); padding:10px; font-size:.85rem; line-height:1.6; }
+  #grid small { font-size:1rem; color:var(--line); }
+  #grid button.back { background:var(--warn); }
+  #grid .back small { color:var(--warn); }
+  #grid button.ok small, #grid button.bad small { color:inherit; }
+  .err { color:var(--bad); }
+</style>
+</head>
+<body>
+<main>
+  <header><h1>Vest Control</h1><div id="status" role="status">Offline</div></header>
+  <div class="row">
+    <button id="connect">Connect</button>
+    <button id="disconnect" disabled>Disconnect</button>
+  </div>
+  <div id="grid"></div>
+  <div id="log" aria-live="polite"></div>
+</main>
+
+<script>
+const BAUD = 115200;   // must match Serial.begin() on the ESP32 (CH340 path below supports 115200 only)
+// Android uses WebUSB (works on most phones); computers use Web Serial.
+const USE_USB = /Android/i.test(navigator.userAgent) && !!navigator.usb;
+const $ = id => document.getElementById(id);
+let link = null;       // { send(text), close() } while connected
+
+function log(msg, isError) {
+  const line = document.createElement('div');
+  line.textContent = new Date().toLocaleTimeString() + '  ' + msg;
+  if (isError) line.className = 'err';
+  $('log').prepend(line);
+  while ($('log').children.length > 30) $('log').lastChild.remove();
+}
+
+function setOnline(on) {
+  $('status').textContent = on ? 'Linked' : 'Offline';
+  $('status').className = on ? 'on' : '';
+  $('connect').disabled = on;
+  $('disconnect').disabled = !on;
+}
+
+// Show text coming back from the ESP32, one line at a time
+let rx = '';
+const decoder = new TextDecoder();
+function receive(bytes) {
+  rx += decoder.decode(bytes, { stream: true });
+  const lines = rx.split('\n');
+  rx = lines.pop().slice(-200);
+  lines.filter(l => l.trim()).forEach(l => log('ESP32: ' + l.trim()));
+}
+
+/* ---------- Computer: Web Serial ---------- */
+async function openSerial() {
+  const port = await navigator.serial.requestPort();
+  await port.open({ baudRate: BAUD });
+  // Release both control lines so the board is not held in reset
+  await port.setSignals({ dataTerminalReady: false, requestToSend: false }).catch(() => {});
+  const writer = port.writable.getWriter();
+  const reader = port.readable.getReader();
+  const reading = (async () => {
+    try {
+      for (;;) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        receive(value);
+      }
+    } catch (e) { /* cable pulled */ }
+    reader.releaseLock();
+  })();
+  return {
+    send: text => writer.write(new TextEncoder().encode(text)),
+    async close() {
+      await reader.cancel().catch(() => {});
+      await reading;
+      writer.releaseLock();
+      await port.close();
+    }
+  };
+}
+
+/* ---------- Android: WebUSB drivers for CP210x, CH340 and CDC ---------- */
+async function openUsb() {
+  const dev = await navigator.usb.requestDevice({ filters: [
+    { vendorId: 0x10C4 },  // Silicon Labs CP210x
+    { vendorId: 0x1A86 },  // WCH CH340 / CH9102
+    { vendorId: 0x303A }   // Espressif native USB (S2, S3, C3)
+  ] });
+  await dev.open();
+  if (!dev.configuration) await dev.selectConfiguration(1);
+
+  const cp210x = dev.vendorId === 0x10C4;
+  const ch340 = dev.vendorId === 0x1A86 && [0x7523, 0x5523].includes(dev.productId);
+  const cdc = !cp210x && !ch340;
+  const all = dev.configuration.interfaces;
+  const data = all.find(i => (!cdc || i.alternate.interfaceClass === 10) &&
+    i.alternate.endpoints.some(e => e.type === 'bulk' && e.direction === 'out'));
+  if (!data) throw new Error('No serial interface found on this device');
+  const num = data.interfaceNumber;
+  await dev.claimInterface(num);
+  const ep = dir => data.alternate.endpoints.find(e => e.type === 'bulk' && e.direction === dir);
+
+  const ctl = async (requestType, recipient, request, value, index, body) => {
+    const r = await dev.controlTransferOut({ requestType, recipient, request, value, index }, body);
+    if (r.status !== 'ok') throw new Error('USB setup failed');
+  };
+  const baudBytes = new Uint8Array(new Uint32Array([BAUD]).buffer);
+
+  if (cp210x) {
+    await ctl('vendor', 'interface', 0x00, 1, num);              // enable port
+    await ctl('vendor', 'interface', 0x1E, 0, num, baudBytes);   // baud rate
+    await ctl('vendor', 'interface', 0x03, 0x0800, num);         // 8N1
+    await ctl('vendor', 'interface', 0x07, 0x0300, num);         // DTR/RTS off
+  } else if (ch340) {
+    await ctl('vendor', 'device', 0xA1, 0, 0);                   // init
+    await ctl('vendor', 'device', 0x9A, 0x1312, 0xCC83);         // 115200 baud
+    await ctl('vendor', 'device', 0x9A, 0x2518, 0x00C3);         // 8N1
+    await ctl('vendor', 'device', 0xA4, 0x00FF, 0);              // DTR/RTS off
+  } else {
+    const comm = all.find(i => i.alternate.interfaceClass === 2);
+    const c = comm ? comm.interfaceNumber : 0;
+    if (comm) await dev.claimInterface(c);
+    await ctl('class', 'interface', 0x20, 0, c, new Uint8Array([...baudBytes, 0, 0, 8]));
+    await ctl('class', 'interface', 0x22, 1, c);                 // DTR on, RTS off
+  }
+
+  const input = ep('in');
+  (async () => {
+    try {
+      while (dev.opened) {
+        const r = await dev.transferIn(input.endpointNumber, input.packetSize);
+        if (r.data) receive(r.data);
+      }
+    } catch (e) { /* closed or unplugged */ }
+  })();
+
+  return {
+    async send(text) {
+      const r = await dev.transferOut(ep('out').endpointNumber, new TextEncoder().encode(text));
+      if (r.status !== 'ok') throw new Error('USB write failed');
+    },
+    close: () => dev.close()
+  };
+}
+
+/* ---------- UI ---------- */
+// EDIT to match your vest: where each sensor is mounted, in order 0 to 5
+const SIDES = ['Front', 'Front', 'Front', 'Back', 'Back', 'Back'];
+
+async function disconnect(reason) {
+  const old = link;
+  if (!old) return;
+  link = null;
+  setOnline(false);
+  try { await old.close(); } catch (e) { /* already gone */ }
+  log(reason);
+}
+
+$('connect').onclick = async () => {
+  $('connect').disabled = true;
+  try {
+    link = USE_USB ? await openUsb() : await openSerial();
+    setOnline(true);
+    log('Connected at ' + BAUD + ' baud');
+  } catch (e) {
+    setOnline(false);
+    log('Connect failed: ' + e.message, true);
+  }
+};
+$('disconnect').onclick = () => disconnect('Disconnected');
+
+async function hit(n, button) {
+  let sent = false;
+  if (!link) log('Not connected. Tap Connect first.', true);
+  else try {
+    await link.send(String(n));
+    sent = true;
+    log('Sent hit on Sensor ' + n + ' (' + SIDES[n] + ')');
+    navigator.vibrate?.(60);
+  } catch (e) {
+    log('Send failed: ' + e.message, true);
+    disconnect('Link lost. Check the cable and reconnect.');
+  }
+  button.className = button.dataset.side + (sent ? ' ok' : ' bad');   // green = sent, red = not sent
+  setTimeout(() => button.className = button.dataset.side, 500);   // same length as the vest's hit
+}
+
+for (let n = 0; n <= 5; n++) {
+  const b = document.createElement('button');
+  b.innerHTML = '<span>Sensor ' + n + '<small>' + SIDES[n] + '</small></span>';
+  b.className = b.dataset.side = SIDES[n].toLowerCase();
+  b.onclick = () => hit(n, b);
+  $('grid').append(b);
+}
+
+navigator.usb?.addEventListener('disconnect', () => disconnect('USB device unplugged'));
+navigator.serial?.addEventListener('disconnect', () => disconnect('USB device unplugged'));
+
+if (!USE_USB && !navigator.serial) {
+  $('connect').disabled = true;
+  log('No USB serial support. Use Chrome or Edge, over https.', true);
+}
+</script>
+</body>
+</html>
